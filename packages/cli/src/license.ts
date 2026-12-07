@@ -2,9 +2,7 @@ import type { LicenseProvider } from '@n8n/backend-common';
 import { Logger } from '@n8n/backend-common';
 import { GlobalConfig } from '@n8n/config';
 import {
-	DEFAULT_WORKFLOW_HISTORY_PRUNE_LIMIT,
 	LICENSE_FEATURES,
-	LICENSE_QUOTAS,
 	Time,
 	UNLIMITED_LICENSE_QUOTA,
 	type BooleanLicenseFeature,
@@ -13,6 +11,7 @@ import {
 import { SettingsRepository } from '@n8n/db';
 import { OnPubSubEvent, OnShutdown } from '@n8n/decorators';
 import { Container, Service } from '@n8n/di';
+import { ensureError } from '@n8n/utils/errors/ensure-error';
 import type { TEntitlement, TLicenseBlock } from '@n8n_io/license-sdk';
 import { LicenseManager } from '@n8n_io/license-sdk';
 import { InstanceSettings } from 'n8n-core';
@@ -35,6 +34,21 @@ export type FeatureReturnType = Partial<
 
 type LicenseRefreshCallback = (cert: string) => void;
 
+/** A free add-on that can be activated next to a paid plan. Lowercased, as the frontend compares it. */
+const REGISTERED_COMMUNITY_PLAN_NAME = 'registered community';
+
+/** Same precedence as the SDK's merge for a single entitlement: overrides win over features. */
+function entitlementPlanName(entitlement: TEntitlement): string | undefined {
+	const planName = entitlement.featureOverrides?.planName ?? entitlement.features?.planName;
+	return typeof planName === 'string' ? planName : undefined;
+}
+
+function isMainPlanFlag(entitlement: TEntitlement): boolean | undefined {
+	const terms = entitlement.productMetadata?.terms;
+	if (typeof terms !== 'object' || terms === null || !('isMainPlan' in terms)) return undefined;
+	return typeof terms.isMainPlan === 'boolean' ? terms.isMainPlan : undefined;
+}
+
 @Service()
 export class License implements LicenseProvider {
 	private manager: LicenseManager | undefined;
@@ -44,6 +58,8 @@ export class License implements LicenseProvider {
 	private refreshCallbacks: LicenseRefreshCallback[] = [];
 
 	private hasWarnedShortDeviceFingerprint = false;
+
+	private readonly loggedPlanNameMismatches = new Set<string>();
 
 	constructor(
 		private readonly logger: Logger,
@@ -110,12 +126,14 @@ export class License implements LicenseProvider {
 				autoRenewTimer: false,
 				renewOnInit: shouldRenew,
 				autoRenewOffset,
-				detachFloatingOnShutdown: this.globalConfig.license.detachFloatingOnShutdown,
+				detachFloatingOnShutdown:
+					this.globalConfig.license.detachFloatingOnShutdown && !this.instanceSettings.isMultiMain,
 				offlineMode,
 				logger: this.logger,
 				loadCertStr: async () => await this.loadCertStr(),
 				saveCertStr,
 				deviceFingerprint: () => this.deviceFingerprint(),
+				installId: this.instanceSettings.installId,
 				collectUsageMetrics,
 				collectPassthroughData,
 				onFeatureChange,
@@ -171,7 +189,12 @@ export class License implements LicenseProvider {
 	}
 
 	private async onFeatureChange() {
-		void this.broadcastReloadLicenseCommand();
+		// The entitlement timer fires on every main at once, so without this check each main publishes the same reload.
+		// `onLicenseRenewed` has no check, because the renewal runs on any main and only that main stored the new cert.
+		// TODO(leaderless): Remove this publish. Each process already updates its own features on this timer.
+		if (this.instanceSettings.isLeader) {
+			void this.broadcastReloadLicenseCommand();
+		}
 		await this.notifyRefreshCallbacks();
 	}
 
@@ -181,8 +204,8 @@ export class License implements LicenseProvider {
 	}
 
 	private async broadcastReloadLicenseCommand() {
-		if (this.globalConfig.executions.mode === 'queue' && this.instanceSettings.isLeader) {
-			const { Publisher } = await import('@/scaling/pubsub/publisher.service.js');
+		if (this.globalConfig.executions.mode === 'queue') {
+			const { Publisher } = await import('@n8n/backend-services');
 			await Container.get(Publisher).publishCommand({ command: 'reload-license' });
 		}
 	}
@@ -236,17 +259,25 @@ export class License implements LicenseProvider {
 		this.logger.debug('License activated');
 	}
 
+	/** Loads the cert another instance stored. Never renews. */
 	@OnPubSubEvent('reload-license')
 	async reload(): Promise<void> {
 		if (!this.manager) {
 			return;
 		}
-		await this.manager.reload();
+		try {
+			await this.manager.reloadStoredCert();
+		} catch (error: unknown) {
+			this.logger.warn('Failed to reload the stored license cert', {
+				error: ensureError(error).message,
+			});
+			return;
+		}
 		await this.notifyRefreshCallbacks();
 		this.logger.debug('License reloaded');
 	}
 
-	/** Runs one auto-renewal pass, gated by the SDK on its auto-renewal flag. */
+	/** Runs one auto-renewal pass. */
 	async renewIfDue(): Promise<void> {
 		await this.manager?.renewIfDue();
 	}
@@ -329,11 +360,6 @@ export class License implements LicenseProvider {
 	/** @deprecated Use `LicenseState.isAiAssistantLicensed` instead. */
 	isAiAssistantEnabled() {
 		return this.isLicensed(LICENSE_FEATURES.AI_ASSISTANT);
-	}
-
-	/** @deprecated Use `LicenseState.isAskAiLicensed` instead. */
-	isAskAiEnabled() {
-		return this.isLicensed(LICENSE_FEATURES.ASK_AI);
 	}
 
 	/** @deprecated Use `LicenseState.isAiCreditsLicensed` instead. */
@@ -420,8 +446,8 @@ export class License implements LicenseProvider {
 		return this.manager?.getCurrentEntitlements() ?? [];
 	}
 
-	getValue<T extends keyof FeatureReturnType>(feature: T): FeatureReturnType[T] {
-		return undefined as FeatureReturnType[T];
+	getValue<T extends keyof FeatureReturnType>(_feature: T): FeatureReturnType[T] {
+		return undefined;
 	}
 
 	getManagementJwt(): string {
@@ -453,6 +479,14 @@ export class License implements LicenseProvider {
 
 	getConsumerId() {
 		return this.manager?.getConsumerId() ?? 'unknown';
+	}
+
+	isEphemeral() {
+		return this.manager?.isEphemeral() ?? false;
+	}
+
+	getDeviceFingerprint() {
+		return this.manager?.getDeviceFingerprint();
 	}
 
 	// Helper functions for computed data
@@ -487,8 +521,65 @@ export class License implements LicenseProvider {
 		return UNLIMITED_LICENSE_QUOTA;
 	}
 
+	/**
+	 * The SDK merges all active entitlements and lets the newest one win, so an add-on that
+	 * started later (such as Registered Community) would otherwise rename a paid plan.
+	 */
 	getPlanName(): string {
-		return 'Enterprise';
+		const mergedPlanName = this.getValue('planName');
+		// Keep the fork plan name when no plan value is available.
+		if (mergedPlanName === undefined) return 'Enterprise';
+
+		const planEntitlement = this.getPlanEntitlement();
+		const planName = planEntitlement && entitlementPlanName(planEntitlement);
+
+		if (planEntitlement && planName && planName !== mergedPlanName) {
+			this.logPlanNameMismatch(planEntitlement, planName, mergedPlanName);
+		}
+
+		return planName ?? mergedPlanName;
+	}
+
+	/**
+	 * The newest entitlement that names a plan and is not an add-on. Sales-led products such as
+	 * Enterprise are not marked as main plans, so a marked plan must not outrank a newer unmarked one.
+	 */
+	private getPlanEntitlement(): TEntitlement | undefined {
+		return this.getCurrentEntitlements()
+			.filter((entitlement) => {
+				const planName = entitlementPlanName(entitlement);
+				return (
+					planName !== undefined &&
+					// TODO(LIC-230): Drop the name check once sales-led products are marked as main plans.
+					planName.toLowerCase() !== REGISTERED_COMMUNITY_PLAN_NAME &&
+					isMainPlanFlag(entitlement) !== false
+				);
+			})
+			.sort((a, b) => b.validFrom.getTime() - a.validFrom.getTime())[0];
+	}
+
+	private logPlanNameMismatch(
+		planEntitlement: TEntitlement,
+		planName: string,
+		mergedPlanName: string,
+	) {
+		const key = `${planName}|${mergedPlanName}`;
+		if (this.loggedPlanNameMismatches.has(key)) return;
+		this.loggedPlanNameMismatches.add(key);
+
+		this.logger.info('License has another active entitlement that names a different plan', {
+			planName,
+			mergedPlanName,
+			planEntitlementId: planEntitlement.id,
+			overridingEntitlementIds: this.getCurrentEntitlements()
+				.filter((entitlement) => entitlementPlanName(entitlement) === mergedPlanName)
+				.map((entitlement) => entitlement.id),
+		});
+	}
+
+	/** Uses `getPlanName()` so that overrides of it, such as in E2E mode, also apply. */
+	isEnterprisePlan(): boolean {
+		return this.getPlanName() === 'Enterprise';
 	}
 
 	getExpiryDate(): Date | null {
@@ -547,6 +638,7 @@ export class License implements LicenseProvider {
 
 	/** @deprecated Use `LicenseState` instead. */
 	isWithinUsersLimit() {
+		// oxlint-disable-next-line typescript/no-deprecated
 		return this.getUsersLimit() === UNLIMITED_LICENSE_QUOTA;
 	}
 

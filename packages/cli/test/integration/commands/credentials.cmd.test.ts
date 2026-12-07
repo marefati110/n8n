@@ -1,6 +1,6 @@
-import { GlobalConfig } from '@n8n/config';
 import { CREDENTIAL_DESCRIPTION_MAX_LENGTH, CREDENTIAL_DESCRIPTIONS_FLAG } from '@n8n/api-types';
 import { getPersonalProject, mockInstance, testDb } from '@n8n/backend-test-utils';
+import { PostHogClient } from '@n8n/backend-services';
 import { CredentialsEntity, DbLock, DbLockService, InstanceCredentialAssignment } from '@n8n/db';
 import type { ContentImportContext, PolicyViolation } from '@n8n/decorators';
 import { Container } from '@n8n/di';
@@ -39,6 +39,8 @@ const [credentialsFixture] = jsonParse<CredentialFixture[]>(
 );
 
 mockInstance(LoadNodesAndCredentials);
+// Keep flag results independent of the live rollout and the PostHog cache.
+const postHogClient = mockInstance(PostHogClient);
 const command = setupTestCommand(ImportCredentialsCommand);
 const IMPORT_CREDENTIAL_USE = {
 	id: 'test:credential-import',
@@ -53,7 +55,9 @@ beforeAll(() => {
 });
 
 beforeEach(async () => {
-	Container.get(GlobalConfig).featureFlags.override[CREDENTIAL_DESCRIPTIONS_FLAG] = true;
+	postHogClient.getFeatureFlagForInstance.mockImplementation(async (flag) =>
+		flag === CREDENTIAL_DESCRIPTIONS_FLAG ? true : undefined,
+	);
 	await testDb.truncate([
 		'InstanceCredentialAssignment',
 		'CredentialsEntity',
@@ -276,11 +280,9 @@ test.each([false, undefined])(
 		await command.run([
 			'--input=./test/integration/commands/import-credentials/credentials-description.json',
 		]);
-		if (enabled === undefined) {
-			delete Container.get(GlobalConfig).featureFlags.override[CREDENTIAL_DESCRIPTIONS_FLAG];
-		} else {
-			Container.get(GlobalConfig).featureFlags.override[CREDENTIAL_DESCRIPTIONS_FLAG] = enabled;
-		}
+		postHogClient.getFeatureFlagForInstance.mockImplementation(async (flag) =>
+			flag === CREDENTIAL_DESCRIPTIONS_FLAG ? enabled : undefined,
+		);
 		const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'n8n-credential-import-'));
 		const inputPath = path.join(temporaryDirectory, 'credentials.json');
 		fs.writeFileSync(
@@ -855,11 +857,11 @@ describe('content-import policy', () => {
 		const service = Container.get(PolicyEnforcementService);
 		// The prototype method, not `service.enforceContentImport`: that is the spy itself.
 		const clearance = PolicyEnforcementService.prototype.enforceContentImport;
-		enforceContentImport.mockImplementation(async (context: ContentImportContext) => {
+		enforceContentImport.mockImplementation(async (context: ContentImportContext, actor) => {
 			if ('credential' in context && context.credential.type === blockedType) {
 				throw new PolicyViolationError([violation]);
 			}
-			return await clearance.call(service, context);
+			return await clearance.call(service, context, actor);
 		});
 	};
 
@@ -893,11 +895,14 @@ describe('content-import policy', () => {
 
 		await command.run([`--input=${inputPath}`]);
 
-		expect(enforceContentImport).toHaveBeenCalledWith({
-			credential: { id: 'blocked', type: 'slackApi' },
-			projectId: ownerProject.id,
-			transport: 'cli',
-		});
+		expect(enforceContentImport).toHaveBeenCalledWith(
+			{
+				credential: { id: 'blocked', type: 'slackApi' },
+				projectId: ownerProject.id,
+				transport: 'cli',
+			},
+			{ kind: 'system', reason: 'cli-import' },
+		);
 		const after = {
 			credentials: await getAllCredentials(),
 			sharings: await getAllSharedCredentials(),
@@ -921,11 +926,14 @@ describe('content-import policy', () => {
 		// Flagless re-import: the batch target is the owner's project, but the row stays the member's.
 		await command.run([`--input=${inputPath}`]);
 
-		expect(enforceContentImport).toHaveBeenCalledWith({
-			credential: { id: 'existing', type: 'aws' },
-			projectId: memberProject.id,
-			transport: 'cli',
-		});
+		expect(enforceContentImport).toHaveBeenCalledWith(
+			{
+				credential: { id: 'existing', type: 'aws' },
+				projectId: memberProject.id,
+				transport: 'cli',
+			},
+			{ kind: 'system', reason: 'cli-import' },
+		);
 	});
 
 	test('fails the import when the policy layer errors', async () => {
@@ -964,8 +972,4 @@ describe('content-import policy', () => {
 			withLock.mockRestore();
 		}
 	});
-});
-
-afterEach(() => {
-	delete Container.get(GlobalConfig).featureFlags.override[CREDENTIAL_DESCRIPTIONS_FLAG];
 });

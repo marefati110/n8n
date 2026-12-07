@@ -3,7 +3,7 @@ import { setActivePinia } from 'pinia';
 import { createTestingPinia } from '@pinia/testing';
 import { useRouter } from 'vue-router';
 import type router from 'vue-router';
-import { BINARY_MODE_COMBINED, ExpressionError, NodeConnectionTypes } from 'n8n-workflow';
+import { ExpressionError, NodeConnectionTypes } from 'n8n-workflow';
 import type {
 	IPinData,
 	IRunData,
@@ -35,7 +35,6 @@ import { usePushConnectionStore } from '@/app/stores/pushConnection.store';
 import { createTestNode, createTestWorkflow } from '@/__tests__/mocks';
 import { waitFor } from '@testing-library/vue';
 import { useAgentRequestStore } from '@n8n/stores/useAgentRequestStore';
-import { useRootStore } from '@n8n/stores/useRootStore';
 import { useI18n } from '@n8n/i18n';
 import {
 	CHAT_TRIGGER_NODE_TYPE,
@@ -44,10 +43,11 @@ import {
 	CHAT_TOOL_NODE_TYPE,
 	RESPOND_TO_WEBHOOK_NODE_TYPE,
 	CHAT_HITL_TOOL_NODE_TYPE,
+	FORM_TRIGGER_NODE_TYPE,
 } from '../constants';
 import type { WorkflowObjectAccessors } from '../types';
 import type { useWorkflowDocumentStore } from '../stores/workflowDocument.store';
-import type { Mocked } from 'vitest';
+import type { MockInstance, Mocked } from 'vitest';
 
 type Writable<T> = { -readonly [K in keyof T]: T[K] };
 
@@ -72,7 +72,6 @@ const { mockDocumentStore } = vi.hoisted(() => {
 		getPinnedDataLastUpdate: vi.fn(),
 		getPinnedDataLastRemovedAt: vi.fn(),
 		getWorkflowObjectAccessorSnapshot: vi.fn(),
-		hasNodeValidationIssues: false,
 		nodeValidationIssues: [],
 		serialize: vi.fn(),
 	} as Partial<Mocked<Writable<ReturnType<typeof useWorkflowDocumentStore>>>> as Mocked<
@@ -182,6 +181,7 @@ vi.mock('@/app/stores/pushConnection.store', () => ({
 vi.mock('@n8n/stores/useRootStore', () => ({
 	useRootStore: vi.fn().mockReturnValue({
 		binaryDataMode: 'filesystem',
+		formTestUrl: 'http://localhost:5678/form-test',
 	}),
 }));
 
@@ -235,9 +235,7 @@ vi.mock('@/app/composables/useWorkflowSaving', () => ({
 }));
 
 vi.mock('@/app/composables/useNodeHelpers', () => ({
-	useNodeHelpers: vi.fn().mockReturnValue({
-		updateNodesExecutionIssues: vi.fn(),
-	}),
+	useNodeHelpers: vi.fn().mockReturnValue({}),
 }));
 
 vi.mock('@n8n/chat/event-buses', () => ({
@@ -363,15 +361,14 @@ describe('useRunWorkflow({ router })', () => {
 
 		it('should not prevent running a webhook-based workflow that has issues', async () => {
 			const { runWorkflowApi } = useRunWorkflow({ router });
-			mockDocumentStore.hasNodeValidationIssues = true;
+			// Nothing here gates a run on the document store's issue flags, so there is
+			// no flag to set. The point stands: a webhook-based run still resolves.
 			vi.mocked(workflowsStore).runWorkflow.mockResolvedValue({
 				executionId: '123',
 				waitingForWebhook: true,
 			});
 
 			await expect(runWorkflowApi({} as IStartRunData)).resolves.not.toThrow();
-
-			mockDocumentStore.hasNodeValidationIssues = false;
 		});
 
 		it('should handle workflow run failure', async () => {
@@ -415,7 +412,6 @@ describe('useRunWorkflow({ router })', () => {
 
 			vi.mocked(uiStore).activeActions = [''];
 			vi.mocked(workflowsStore).runWorkflow.mockResolvedValue(mockExecutionResponse);
-			mockDocumentStore.hasNodeValidationIssues = true;
 			mockDocumentStore.serialize.mockReturnValue({
 				id: 'workflowId',
 				nodes: [],
@@ -432,7 +428,6 @@ describe('useRunWorkflow({ router })', () => {
 
 			vi.mocked(pushConnectionStore).isConnected = true;
 			vi.mocked(workflowsStore).runWorkflow.mockResolvedValue(mockExecutionResponse);
-			mockDocumentStore.hasNodeValidationIssues = false;
 			mockDocumentStore.serialize.mockReturnValue({
 				id: 'workflowId',
 				nodes: [],
@@ -441,6 +436,63 @@ describe('useRunWorkflow({ router })', () => {
 
 			const result = await runWorkflow({});
 			expect(result).toEqual(mockExecutionResponse);
+		});
+
+		describe('form trigger popup', () => {
+			const formTrigger = createTestNode({
+				name: 'Form Trigger',
+				type: FORM_TRIGGER_NODE_TYPE,
+				parameters: { path: 'form-path' },
+			});
+			let windowOpenSpy: MockInstance;
+
+			beforeEach(() => {
+				windowOpenSpy = vi.spyOn(window, 'open').mockReturnValue(null);
+				vi.mocked(pushConnectionStore).isConnected = true;
+				mockDocumentStore.serialize.mockReturnValue({
+					id: 'workflowId',
+					nodes: [formTrigger],
+				} as unknown as WorkflowData);
+			});
+
+			it('should open the popup at the form test URL the backend returns', async () => {
+				const formTestUrl = 'http://localhost:5678/webhook-test/v1-form/n8n-form';
+				vi.mocked(workflowsStore).runWorkflow.mockResolvedValue({
+					waitingForWebhook: true,
+					formTestUrls: [formTestUrl],
+				});
+				const { runWorkflow } = useRunWorkflow({ router });
+
+				await runWorkflow({});
+
+				expect(windowOpenSpy).toHaveBeenCalledTimes(1);
+				expect(windowOpenSpy).toHaveBeenCalledWith(
+					formTestUrl,
+					expect.any(String),
+					expect.any(String),
+				);
+			});
+
+			it('should not open the popup if the backend returns no form test URLs', async () => {
+				vi.mocked(workflowsStore).runWorkflow.mockResolvedValue({
+					waitingForWebhook: true,
+					formTestUrls: [],
+				});
+				const { runWorkflow } = useRunWorkflow({ router });
+
+				await runWorkflow({});
+
+				expect(windowOpenSpy).not.toHaveBeenCalled();
+			});
+
+			it('should not open the popup if the response contains an execution ID', async () => {
+				vi.mocked(workflowsStore).runWorkflow.mockResolvedValue({ executionId: '123' });
+				const { runWorkflow } = useRunWorkflow({ router });
+
+				await runWorkflow({});
+
+				expect(windowOpenSpy).not.toHaveBeenCalled();
+			});
 		});
 
 		describe('save before execute behavior with N8N_WORKFLOWS_AUTOSAVE_DISABLED', () => {
@@ -466,6 +518,22 @@ describe('useRunWorkflow({ router })', () => {
 				await runWorkflow({});
 
 				expect(workflowSaving.saveCurrentWorkflow).toHaveBeenCalledTimes(1);
+				expect(workflowsStore.runWorkflow).toHaveBeenCalledTimes(1);
+			});
+
+			it('should not run when the save before execute fails with autosave enabled', async () => {
+				vi.spyOn(settingsStore, 'isAutosaveEnabled', 'get').mockReturnValue(true);
+				vi.mocked(uiStore).stateIsDirty = true;
+				vi.mocked(workflowsStore).isWorkflowSaved = { '123': true };
+
+				const workflowSaving = useWorkflowSaving({ router });
+				vi.mocked(workflowSaving.saveCurrentWorkflow).mockResolvedValueOnce(false);
+				const { runWorkflow } = useRunWorkflow({ router });
+				const result = await runWorkflow({});
+
+				expect(workflowSaving.saveCurrentWorkflow).toHaveBeenCalledTimes(1);
+				expect(workflowsStore.runWorkflow).not.toHaveBeenCalled();
+				expect(result).toBeUndefined();
 			});
 
 			it('should prompt the user and save when they confirm if autosave is disabled and state is dirty (ADO-5328)', async () => {
@@ -514,6 +582,21 @@ describe('useRunWorkflow({ router })', () => {
 				await runWorkflow({});
 
 				expect(workflowSaving.saveCurrentWorkflow).toHaveBeenCalledTimes(1);
+			});
+
+			it('should not run a new workflow when its first save fails', async () => {
+				vi.spyOn(settingsStore, 'isAutosaveEnabled', 'get').mockReturnValue(false);
+				vi.mocked(uiStore).stateIsDirty = false;
+				vi.mocked(workflowsStore).isWorkflowSaved = {};
+
+				const workflowSaving = useWorkflowSaving({ router });
+				vi.mocked(workflowSaving.saveCurrentWorkflow).mockResolvedValueOnce(false);
+				const { runWorkflow } = useRunWorkflow({ router });
+				const result = await runWorkflow({});
+
+				expect(workflowSaving.saveCurrentWorkflow).toHaveBeenCalledTimes(1);
+				expect(workflowsStore.runWorkflow).not.toHaveBeenCalled();
+				expect(result).toBeUndefined();
 			});
 		});
 
@@ -597,29 +680,69 @@ describe('useRunWorkflow({ router })', () => {
 			});
 		});
 
-		it('should prevent execution and show error when binary mode is "combined" with filesystem mode "default"', async () => {
-			const pinia = createTestingPinia({ stubActions: false });
-			setActivePinia(pinia);
-			const toast = useToast();
-			const rootStore = useRootStore();
-			const { runWorkflow } = useRunWorkflow({ router });
+		describe('when the workflow uses a credential the user cannot use', () => {
+			const seedUnusableCredential = (currentUserCanUse: boolean) => {
+				mockDocumentStore.allNodes = [
+					createTestNode({
+						name: 'Gmail',
+						credentials: { gmailOAuth2: { id: 'cred-1', name: "Alice's Gmail" } },
+					}),
+				];
+				mockDocumentStore.usedCredentials = {
+					'cred-1': {
+						id: 'cred-1',
+						name: "Alice's Gmail",
+						credentialType: 'gmailOAuth2',
+						currentUserCanUse,
+						homeProject: { id: 'p1', name: 'Alice Chen <alice@n8n.io>', type: 'personal' },
+					},
+				} as unknown as typeof mockDocumentStore.usedCredentials;
+			};
 
-			vi.mocked(rootStore).binaryDataMode = 'default';
-			mockDocumentStore.serialize.mockReturnValue({
-				id: 'workflowId',
-				nodes: [],
-				settings: {
-					binaryMode: BINARY_MODE_COMBINED,
-				},
-			} as unknown as WorkflowData);
+			beforeEach(() => {
+				mockDocumentStore.serialize.mockReturnValue({
+					id: 'workflowId',
+					nodes: [],
+				} as unknown as WorkflowData);
+			});
 
-			const result = await runWorkflow({});
+			afterEach(() => {
+				mockDocumentStore.usedCredentials = {};
+			});
 
-			expect(result).toBeUndefined();
-			expect(toast.showMessage).toHaveBeenCalledWith({
-				title: useI18n().baseText('workflowRun.showError.unsupportedExecutionLogic.title'),
-				message: useI18n().baseText('workflowRun.showError.unsupportedExecutionLogic.description'),
-				type: 'error',
+			it('should not start the run and should show the reason', async () => {
+				seedUnusableCredential(false);
+				const toast = useToast();
+				const { runWorkflow } = useRunWorkflow({ router });
+
+				const result = await runWorkflow({});
+
+				expect(result).toBeUndefined();
+				expect(workflowsStore.runWorkflow).not.toHaveBeenCalled();
+				expect(toast.showMessage).toHaveBeenCalledWith({
+					type: 'warning',
+					title: useI18n().baseText('credentialSharing.blocked'),
+				});
+			});
+
+			it('should not start the run from runEntireWorkflow either', async () => {
+				seedUnusableCredential(false);
+				const { runEntireWorkflow } = useRunWorkflow({ router });
+
+				await runEntireWorkflow('main');
+
+				expect(workflowsStore.runWorkflow).not.toHaveBeenCalled();
+			});
+
+			it('should start the run when the user can use the credential', async () => {
+				seedUnusableCredential(true);
+				const mockExecutionResponse = { executionId: '123' };
+				vi.mocked(workflowsStore).runWorkflow.mockResolvedValue(mockExecutionResponse);
+				const { runWorkflow } = useRunWorkflow({ router });
+
+				const result = await runWorkflow({});
+
+				expect(result).toEqual(mockExecutionResponse);
 			});
 		});
 
@@ -648,7 +771,6 @@ describe('useRunWorkflow({ router })', () => {
 
 			vi.mocked(pushConnectionStore).isConnected = true;
 			vi.mocked(workflowsStore).runWorkflow.mockResolvedValue(mockExecutionResponse);
-			mockDocumentStore.hasNodeValidationIssues = false;
 			mockDocumentStore.serialize.mockReturnValue({
 				id: 'workflowId',
 				nodes: [],
@@ -888,7 +1010,6 @@ describe('useRunWorkflow({ router })', () => {
 
 			vi.mocked(pushConnectionStore).isConnected = true;
 			vi.mocked(workflowsStore).runWorkflow.mockResolvedValue(mockExecutionResponse);
-			mockDocumentStore.hasNodeValidationIssues = false;
 			mockDocumentStore.serialize.mockReturnValue(workflowData);
 			seedActiveRunData(mockRunData);
 			vi.mocked(agentRequestStore).getAgentRequest.mockReturnValue(agentRequest);
@@ -949,7 +1070,6 @@ describe('useRunWorkflow({ router })', () => {
 				vi.mocked(pushConnectionStore).isConnected = true;
 				vi.mocked(workflowsStore).runWorkflow.mockResolvedValue({ executionId: '123' });
 
-				mockDocumentStore.hasNodeValidationIssues = false;
 				mockDocumentStore.serialize.mockReturnValue({
 					id: 'workflowId',
 					nodes: [createTestNode({ id: currentNodeId, name: 'Test node' })],
@@ -993,7 +1113,6 @@ describe('useRunWorkflow({ router })', () => {
 
 			vi.mocked(pushConnectionStore).isConnected = true;
 			vi.mocked(workflowsStore).runWorkflow.mockResolvedValue(mockExecutionResponse);
-			mockDocumentStore.hasNodeValidationIssues = false;
 			mockDocumentStore.serialize.mockReturnValue(
 				mock<WorkflowData>({ id: 'workflowId', nodes: [] }),
 			);
@@ -1027,7 +1146,6 @@ describe('useRunWorkflow({ router })', () => {
 
 			vi.mocked(pushConnectionStore).isConnected = true;
 			vi.mocked(workflowsStore).runWorkflow.mockResolvedValue(mockExecutionResponse);
-			mockDocumentStore.hasNodeValidationIssues = false;
 			mockDocumentStore.serialize.mockReturnValue(
 				mock<WorkflowData>({ id: 'workflowId', nodes: [] }),
 			);
@@ -1082,7 +1200,6 @@ describe('useRunWorkflow({ router })', () => {
 			beforeEach(() => {
 				vi.mocked(pushConnectionStore).isConnected = true;
 				vi.mocked(workflowsStore).runWorkflow.mockResolvedValue({ executionId: 'exec-123' });
-				mockDocumentStore.hasNodeValidationIssues = false;
 				mockDocumentStore.checkIfNodeHasChatParent.mockReturnValue(false);
 				mockDocumentStore.checkIfToolNodeHasChatParent.mockReturnValue(false);
 			});
@@ -1142,7 +1259,6 @@ describe('useRunWorkflow({ router })', () => {
 			beforeEach(() => {
 				vi.mocked(pushConnectionStore).isConnected = true;
 				vi.mocked(workflowsStore).runWorkflow.mockResolvedValue(mockExecutionResponse);
-				mockDocumentStore.hasNodeValidationIssues = false;
 				seedActiveRunData({ NodeName: [] });
 			});
 

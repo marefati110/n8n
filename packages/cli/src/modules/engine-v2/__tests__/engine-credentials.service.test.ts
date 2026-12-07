@@ -4,8 +4,7 @@ import { mock } from 'vitest-mock-extended';
 
 import type { CredentialsHelper } from '@/credentials-helper';
 import { CredentialNotFoundError } from '@/errors/credential-not-found.error';
-import { ForbiddenError } from '@/errors/response-errors/forbidden.error';
-import { NotFoundError } from '@/errors/response-errors/not-found.error';
+import { ForbiddenError, NotFoundError } from '@n8n/errors';
 import type { CredentialsPermissionChecker } from '@/executions/pre-execution-checks';
 
 import type { ResolveCredentialRequest } from '../engine-credentials.contract';
@@ -47,6 +46,7 @@ describe('EngineCredentialsService', () => {
 			homeProject: mock(),
 			inaccessibleIds: [],
 			unusableForActingUser: [],
+			personalRouteIds: [],
 		});
 		vi.mocked(credentialsHelper.getDecrypted).mockResolvedValue(decrypted);
 	});
@@ -99,6 +99,7 @@ describe('EngineCredentialsService', () => {
 				homeProject: mock(),
 				inaccessibleIds: ['cred-1'],
 				unusableForActingUser: [],
+				personalRouteIds: [],
 			});
 
 			await expect(service.resolve(resolveRequest)).rejects.toThrow(ForbiddenError);

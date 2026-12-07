@@ -8,9 +8,9 @@ import {
 	isNodeClassInstance,
 	NodeHelpers,
 	resolveWebhookDescriptionField,
-	UnexpectedError,
 	WebhookPathTakenError,
 } from 'n8n-workflow';
+import { UnexpectedError } from '@n8n/errors';
 import type {
 	IHttpRequestMethods,
 	INode,
@@ -26,7 +26,7 @@ import type {
 } from 'n8n-workflow';
 
 import { NodeTypes } from '@/node-types';
-import { CacheService } from '@/services/cache/cache.service';
+import { CacheService } from '@n8n/backend-services';
 
 import type { Method } from './webhook.types';
 
@@ -298,7 +298,13 @@ export class WebhookService {
 	}
 
 	private async deleteWebhooks(webhooks: WebhookEntity[]) {
-		void this.cacheService.deleteMany(webhooks.map((w) => w.cacheKey));
+		try {
+			await this.cacheService.deleteMany(webhooks.map((w) => w.cacheKey));
+		} catch (error) {
+			this.logger.warn('Failed to remove webhooks from cache', {
+				error: ensureError(error).message,
+			});
+		}
 
 		return await this.webhookRepository.remove(webhooks);
 	}
@@ -501,6 +507,7 @@ export class WebhookService {
 		property: string,
 		defaultValue?: string | boolean,
 	) {
+		// TODO(native-evaluation rollout, CAT-4699): remove the native resolution, keep the engine call.
 		const native = resolveWebhookDescriptionField(node, webhookDescription, property);
 		if (native.resolved) return native.value;
 
