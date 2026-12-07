@@ -33,7 +33,6 @@ import { useNodeSettingsParameters } from '@/features/ndv/settings/composables/u
 import { injectNDVStore } from '@/features/ndv/shared/ndv.store';
 import { useI18n } from '@n8n/i18n';
 import AssignmentCollection from './AssignmentCollection/AssignmentCollection.vue';
-import ButtonParameter from './ButtonParameter/ButtonParameter.vue';
 import FilterConditions from './FilterConditions/FilterConditions.vue';
 import ImportCurlParameter from './ImportCurlParameter.vue';
 import MultipleParameter from './MultipleParameter.vue';
@@ -149,14 +148,11 @@ onErrorCaptured((e, component) => {
 
 const node = computed(() => props.node ?? ndvStore.value.activeNode);
 
-// Whether the active Agent v3+ node has a Chat Trigger (or Manual Chat Trigger) in its
-// main-connection ancestry. Used as a reactive dependency of the parameter watch so the
-// prompt-source dropdown re-filters when a chat trigger is wired/removed while the NDV is open.
-const hasChatOrManualChatParent = computed(() =>
-	Boolean(
-		node.value &&
-			workflowDocumentStore?.value?.checkIfNodeHasChatOrManualChatParent(node.value.name),
-	),
+// Whether the active Agent v3+ node has a Chat Trigger in its main-connection ancestry.
+// Used as a reactive dependency of the parameter watch so the prompt-source dropdown
+// re-filters when a chat trigger is wired or removed while the NDV is open.
+const hasChatParent = computed(() =>
+	Boolean(node.value && workflowDocumentStore?.value?.checkIfNodeHasChatParent(node.value.name)),
 );
 
 const nodeType = computed(() => {
@@ -188,7 +184,7 @@ const parameterItems = ref<ParameterComputedData[]>([]);
 let previousParameterNames: string[] = [];
 
 throttledWatch(
-	[() => props.parameters, () => props.nodeValues, node, hasChatOrManualChatParent],
+	[() => props.parameters, () => props.nodeValues, node, hasChatParent],
 	async () => {
 		// Pre-calculate disabled state map
 		const disabledMap: Record<string, boolean> = {};
@@ -432,12 +428,11 @@ function updateWaitParameters(parameters: INodeProperties[], nodeName: string) {
 	return parameters;
 }
 
-// Agent v3+ 'auto' prompt source reads the message from a connected chat trigger
-// (Chat Trigger or Manual Chat Trigger). Keep it visible, but disable it when neither
-// is in the node's main-connection ancestry so users can still discover the mode.
+// Agent v3+ 'auto' prompt source reads the message from a connected Chat Trigger.
+// Keep it visible, but disable it when no Chat Trigger is in the node's
+// main-connection ancestry so users can still discover the mode.
 function updateAgentParameters(parameters: INodeProperties[], nodeName: string) {
-	const hasChatParent =
-		workflowDocumentStore?.value?.checkIfNodeHasChatOrManualChatParent(nodeName);
+	const hasChatParent = workflowDocumentStore?.value?.checkIfNodeHasChatParent(nodeName);
 	if (hasChatParent) {
 		return parameters;
 	}
@@ -601,7 +596,10 @@ async function getDependentParametersValues(parameter: INodeProperties): Promise
 
 		const returnValues: string[] = [];
 		for (let parameterPath of loadOptionsDependsOn) {
-			parameterPath = resolveRelativePath(props.path, parameterPath);
+			// '&recordType' means the recordType next to this parameter. resolveRelativePath
+			// replaces the last path segment, so give it this parameter's path, not the list path:
+			// 'parameters.entries.entry[1].attributes' -> 'entries.entry[1].recordType'
+			parameterPath = resolveRelativePath(getPath(parameter.name), parameterPath);
 
 			returnValues.push(get(resolvedNodeParameters, parameterPath) as string);
 		}
@@ -845,7 +843,7 @@ watch(
 					<template #trailingContent>
 						<N8nIcon
 							icon="x"
-							title="Dismiss"
+							:title="i18n.baseText('generic.dismiss')"
 							size="medium"
 							type="secondary"
 							class="callout-dismiss"
@@ -855,16 +853,6 @@ watch(
 					</template>
 				</N8nCallout>
 			</template>
-
-			<div v-else-if="item.parameter.type === 'button'" class="parameter-item">
-				<ButtonParameter
-					:parameter="item.parameter"
-					:path="path"
-					:value="getParameterValue<string>(item.parameter.name)"
-					:is-read-only="isReadOnly"
-					@value-changed="valueChanged"
-				/>
-			</div>
 
 			<div
 				v-else-if="['collection', 'fixedCollection'].includes(item.parameter.type)"
@@ -1117,7 +1105,7 @@ watch(
 		padding: 0.7em;
 
 		a {
-			font-weight: var(--font-weight--bold);
+			font-weight: var(--font-weight--medium);
 		}
 	}
 

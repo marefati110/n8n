@@ -223,7 +223,7 @@ describe('validateWorkflowConfig', () => {
 				}),
 			);
 			const node = makeNode({
-				type: 'n8n-nodes-base.openAi',
+				type: '@n8n/n8n-nodes-langchain.openAi',
 				credentials: {
 					openAiApi: {
 						id: null,
@@ -247,7 +247,7 @@ describe('validateWorkflowConfig', () => {
 				}),
 			);
 			const node = makeNode({
-				type: 'n8n-nodes-base.openAi',
+				type: '@n8n/n8n-nodes-langchain.openAi',
 				credentials: {
 					openAiApi: { id: AI_GATEWAY_MANAGED_TAG, name: 'Gateway credits' } as unknown as {
 						id: string;
@@ -659,6 +659,27 @@ describe('validateWorkflowConfig', () => {
 			expect(result.issues['HTTP Request'].execution).toBe(true);
 			expect(result.summary).toContain(
 				'HTTP Request: execution: A previous execution of this node failed: connect ECONNREFUSED',
+			);
+		});
+
+		it('flags a node whose most recent execution failed with an error n8n redacted', async () => {
+			const context = createMockContext();
+			(context.workflowService.getAsWorkflowJSON as Mock).mockResolvedValue(
+				makeWorkflow([makeNode({ name: 'HTTP Request' })]),
+			);
+			(context.nodeService.getDescription as Mock).mockResolvedValue(
+				makeDescription({ credentials: [] }),
+			);
+			stubLatestRunData(context, {
+				'HTTP Request': [{ redactedError: { type: 'NodeApiError', httpCode: '404' } }],
+			});
+
+			const result = await validateWorkflowConfig(context, { workflowId: 'w1' });
+
+			expect(result.valid).toBe(false);
+			expect(result.issues['HTTP Request'].execution).toBe(true);
+			expect(result.summary).toContain(
+				'HTTP Request: execution: A previous execution of this node failed: NodeApiError error (404) (details hidden by n8n)',
 			);
 		});
 
